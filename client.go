@@ -28,7 +28,7 @@ const (
 	// the next daily reset, which is hours.
 	DefaultMaxRetryWait = 60 * time.Second
 	// Version is the SDK version.
-	Version = "1.8.0"
+	Version = "1.9.0"
 )
 
 // futuresContractSlugs maps short futures contract codes to the API path slug
