@@ -1,6 +1,28 @@
 package oilpriceapi
 
-import "fmt"
+import (
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+const (
+	// HeaderBillingStatus carries a proactive billing status warning on API
+	// responses (for example, "past_due" or "payment_failed").
+	HeaderBillingStatus = "X-OilPriceAPI-Billing-Status"
+	// HeaderBillingAction carries the self-serve billing portal URL associated
+	// with a proactive billing warning header.
+	HeaderBillingAction = "X-OilPriceAPI-Billing-Action"
+)
+
+// BillingWarning captures proactive account billing status surfaced by API
+// response headers (X-OilPriceAPI-Billing-Status / X-OilPriceAPI-Billing-Action)
+// or a 402 payment_failed error body.
+type BillingWarning struct {
+	Status    string `json:"status"`
+	ActionURL string `json:"action_url,omitempty"`
+	Message   string `json:"message,omitempty"`
+}
 
 // AuthenticationError is returned when API authentication fails.
 type AuthenticationError struct {
@@ -40,15 +62,99 @@ func (e *ServerError) Error() string {
 	return fmt.Sprintf("server error (%d): %s", e.StatusCode, e.Message)
 }
 
-// APIError is a generic API error.
+// APIError is a generic API error. On HTTP 402 Payment Required responses, the
+// self-serve recovery URL fields are populated when present in the response
+// payload or headers.
 type APIError struct {
-	Message    string
-	StatusCode int
+	Message               string
+	StatusCode            int
+	CheckoutURL           string
+	CreditPackCheckoutURL string
+	UpgradeURL            string
+	PortalURL             string
+	BillingWarning        *BillingWarning
+}
+
+// IsPaymentRequired reports whether the error originated from an HTTP 402
+// Payment Required response.
+func (e *APIError) IsPaymentRequired() bool {
+	return e != nil && e.StatusCode == http.StatusPaymentRequired
+}
+
+// RecoveryURL returns the highest-priority self-serve recovery URL populated on
+// this error, or an empty string if none were returned.
+func (e *APIError) RecoveryURL() string {
+	if e == nil {
+		return ""
+	}
+	for _, candidate := range []string{
+		e.CheckoutURL,
+		e.CreditPackCheckoutURL,
+		e.UpgradeURL,
+		e.PortalURL,
+	} {
+		if candidate != "" {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func (e *APIError) Error() string {
-	return fmt.Sprintf("API error (%d): %s", e.StatusCode, e.Message)
+	base := fmt.Sprintf("API error (%d): %s", e.StatusCode, e.Message)
+	var links []string
+	if e.CheckoutURL != "" {
+		links = append(links, "checkout="+e.CheckoutURL)
+	}
+	if e.CreditPackCheckoutURL != "" {
+		links = append(links, "credit_pack_checkout="+e.CreditPackCheckoutURL)
+	}
+	if e.UpgradeURL != "" {
+		links = append(links, "upgrade="+e.UpgradeURL)
+	}
+	if e.PortalURL != "" {
+		links = append(links, "portal="+e.PortalURL)
+	}
+	if len(links) == 0 {
+		return base
+	}
+	return base + " [" + strings.Join(links, ", ") + "]"
 }
+
+// SignatureVerificationError is returned when offline or online Ed25519
+// attestation verification fails.
+type SignatureVerificationError struct {
+	Reason  string
+	KeyID   string
+	Message string
+	Err     error
+}
+
+func (e *SignatureVerificationError) Error() string {
+	var b strings.Builder
+	b.WriteString("signature verification failed")
+	if e.Reason != "" {
+		b.WriteString(" (")
+		b.WriteString(e.Reason)
+		b.WriteString(")")
+	}
+	if e.KeyID != "" {
+		b.WriteString(" [kid=")
+		b.WriteString(e.KeyID)
+		b.WriteString("]")
+	}
+	if e.Message != "" {
+		b.WriteString(": ")
+		b.WriteString(e.Message)
+	}
+	if e.Err != nil {
+		b.WriteString(": ")
+		b.WriteString(e.Err.Error())
+	}
+	return b.String()
+}
+
+func (e *SignatureVerificationError) Unwrap() error { return e.Err }
 
 // StreamRejectedError is returned when the server rejects the WebSocket
 // subscription. Dataset access varies by plan and account entitlement.

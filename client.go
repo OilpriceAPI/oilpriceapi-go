@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -65,12 +66,21 @@ func futuresSlug(contract string) string {
 
 // Client is the Oil Price API client.
 type Client struct {
-	apiKey       string
-	baseURL      string
-	retries      int
-	maxRetryWait time.Duration
-	httpClient   *http.Client
-	timeout      *time.Duration
+	apiKey              string
+	baseURL             string
+	retries             int
+	maxRetryWait        time.Duration
+	httpClient          *http.Client
+	timeout             *time.Duration
+	etagCacheDisabled   bool
+	etagCacheMaxEntries int
+	etagCache           *etagCache
+	onBillingWarning    func(BillingWarning)
+
+	mu                   sync.RWMutex
+	lastBillingWarning   *BillingWarning
+	lastSignatureReceipt *SignatureReceipt
+	verifier             *SignatureVerifier
 }
 
 // ClientOption is a functional option for configuring the client.
@@ -106,6 +116,9 @@ func NewClient(apiKey string, opts ...ClientOption) *Client {
 		httpClient := *c.httpClient
 		httpClient.Timeout = *c.timeout
 		c.httpClient = &httpClient
+	}
+	if !c.etagCacheDisabled {
+		c.etagCache = newETagCache(c.etagCacheMaxEntries)
 	}
 
 	return c
@@ -172,6 +185,77 @@ func WithHTTPClient(client *http.Client) ClientOption {
 		}
 		c.httpClient = client
 	}
+}
+
+// WithETagCache enables or disables automatic ETag / If-None-Match caching
+// (HTTP 304 Not Modified replay) for GET requests. ETag caching is enabled by
+// default; pass false to opt out.
+func WithETagCache(enabled bool) ClientOption {
+	return func(c *Client) {
+		c.etagCacheDisabled = !enabled
+	}
+}
+
+// WithETagCacheMaxEntries bounds the number of GET responses kept in the
+// in-memory ETag cache (default DefaultETagCacheMaxEntries). A non-positive
+// value restores DefaultETagCacheMaxEntries.
+func WithETagCacheMaxEntries(maxEntries int) ClientOption {
+	return func(c *Client) {
+		c.etagCacheMaxEntries = maxEntries
+	}
+}
+
+// WithOnBillingWarning registers an optional callback invoked whenever an API
+// response carries X-OilPriceAPI-Billing-Status or X-OilPriceAPI-Billing-Action
+// headers (for example, "past_due" on a 2xx response or "payment_failed" on a
+// 402 response).
+func WithOnBillingWarning(fn func(BillingWarning)) ClientOption {
+	return func(c *Client) {
+		c.onBillingWarning = fn
+	}
+}
+
+// ClearETagCache empties the client's in-memory ETag cache and resets its
+// hit/miss counters.
+func (c *Client) ClearETagCache() {
+	if c.etagCache != nil {
+		c.etagCache.clear()
+	}
+}
+
+// ETagCacheStats returns the current size and hit/miss counts of the client's
+// ETag cache.
+func (c *Client) ETagCacheStats() ETagCacheStats {
+	if c.etagCache == nil {
+		return ETagCacheStats{}
+	}
+	return c.etagCache.stats()
+}
+
+// LastBillingWarning returns a copy of the proactive billing warning observed
+// on the most recent response, or nil if the most recent response carried no
+// billing warning headers.
+func (c *Client) LastBillingWarning() *BillingWarning {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.lastBillingWarning == nil {
+		return nil
+	}
+	cp := *c.lastBillingWarning
+	return &cp
+}
+
+// LastSignatureReceipt returns a copy of the cryptographic attestation headers
+// observed on the most recent 2xx response, or nil if that response was not
+// signed. Call VerifyResponse to cryptographically verify the receipt offline.
+func (c *Client) LastSignatureReceipt() *SignatureReceipt {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.lastSignatureReceipt == nil {
+		return nil
+	}
+	cp := *c.lastSignatureReceipt
+	return &cp
 }
 
 // GetDemoPrices fetches demo prices (no authentication required).
@@ -849,9 +933,160 @@ func (c *Client) handleError(resp *http.Response) error {
 		return &NotFoundError{Message: message}
 	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable:
 		return &ServerError{Message: message, StatusCode: resp.StatusCode}
+	case http.StatusPaymentRequired:
+		apiErr := &APIError{Message: message, StatusCode: resp.StatusCode}
+		populatePaymentRequiredFields(apiErr, body, resp.Header)
+		if apiErr.BillingWarning != nil {
+			c.recordBillingWarning(apiErr.BillingWarning)
+		}
+		return apiErr
 	default:
 		return &APIError{Message: message, StatusCode: resp.StatusCode}
 	}
+}
+
+func (c *Client) observeSuccessHeaders(headers http.Header) {
+	warning := parseBillingWarningHeaders(headers)
+	c.recordBillingWarning(warning)
+
+	receipt := ExtractSignatureReceipt(headers)
+	c.mu.Lock()
+	c.lastSignatureReceipt = receipt
+	c.mu.Unlock()
+}
+
+func (c *Client) recordBillingWarning(warning *BillingWarning) {
+	var cp *BillingWarning
+	if warning != nil {
+		w := *warning
+		cp = &w
+	}
+	c.mu.Lock()
+	c.lastBillingWarning = cp
+	cb := c.onBillingWarning
+	c.mu.Unlock()
+
+	if cp != nil && cb != nil {
+		cb(*cp)
+	}
+}
+
+func parseBillingWarningHeaders(headers http.Header) *BillingWarning {
+	if headers == nil {
+		return nil
+	}
+	status := strings.TrimSpace(headers.Get(HeaderBillingStatus))
+	action := strings.TrimSpace(headers.Get(HeaderBillingAction))
+	if status == "" && action == "" {
+		return nil
+	}
+	return &BillingWarning{
+		Status:    status,
+		ActionURL: action,
+	}
+}
+
+// populatePaymentRequiredFields parses self-serve recovery URLs and billing
+// warnings from an HTTP 402 JSON body and headers into APIError.
+func populatePaymentRequiredFields(apiErr *APIError, body []byte, headers http.Header) {
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err == nil && root != nil {
+		apiErr.CheckoutURL = firstNonEmptyString(
+			stringField(root, "checkout_url"),
+			nestedStringField(root, "data", "checkout_url"),
+			nestedStringField(root, "error", "checkout_url"),
+			nestedStringField(root, "recommended_plan", "checkout_url"),
+		)
+		apiErr.CreditPackCheckoutURL = firstNonEmptyString(
+			stringField(root, "credit_pack_checkout_url"),
+			nestedStringField(root, "data", "credit_pack_checkout_url"),
+			nestedStringField(root, "error", "credit_pack_checkout_url"),
+			nestedStringField(root, "options", "purchase_credits", "checkout_url"),
+			nestedStringField(root, "options", "purchase_credits", "url"),
+		)
+		apiErr.UpgradeURL = firstNonEmptyString(
+			stringField(root, "upgrade_url"),
+			nestedStringField(root, "data", "upgrade_url"),
+			nestedStringField(root, "error", "upgrade_url"),
+			nestedStringField(root, "options", "upgrade", "url"),
+			nestedStringField(root, "cta", "url"),
+		)
+		apiErr.PortalURL = firstNonEmptyString(
+			stringField(root, "portal_url"),
+			nestedStringField(root, "data", "portal_url"),
+			nestedStringField(root, "error", "portal_url"),
+			nestedStringField(root, "billing_warning", "action_url"),
+		)
+
+		if bwMap, ok := root["billing_warning"].(map[string]any); ok {
+			bw := &BillingWarning{
+				Status:    stringField(bwMap, "status"),
+				ActionURL: stringField(bwMap, "action_url"),
+				Message:   stringField(bwMap, "message"),
+			}
+			if bw.Status != "" || bw.ActionURL != "" || bw.Message != "" {
+				apiErr.BillingWarning = bw
+			}
+		}
+	}
+
+	if headerBW := parseBillingWarningHeaders(headers); headerBW != nil {
+		if apiErr.BillingWarning == nil {
+			apiErr.BillingWarning = headerBW
+		} else {
+			if apiErr.BillingWarning.Status == "" {
+				apiErr.BillingWarning.Status = headerBW.Status
+			}
+			if apiErr.BillingWarning.ActionURL == "" {
+				apiErr.BillingWarning.ActionURL = headerBW.ActionURL
+			}
+		}
+		if apiErr.PortalURL == "" && headerBW.ActionURL != "" {
+			apiErr.PortalURL = headerBW.ActionURL
+		}
+	}
+}
+
+func stringField(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	v, ok := m[key]
+	if !ok {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func nestedStringField(m map[string]any, keys ...string) string {
+	cur := m
+	for i := 0; i < len(keys)-1; i++ {
+		if cur == nil {
+			return ""
+		}
+		next, ok := cur[keys[i]].(map[string]any)
+		if !ok {
+			return ""
+		}
+		cur = next
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	return stringField(cur, keys[len(keys)-1])
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // doRequest makes an authenticated request with retry logic.
@@ -882,6 +1117,22 @@ func (c *Client) doRequestWithHeaders(ctx context.Context, method, endpoint stri
 	// Only safe requests are replayed automatically. See retry.go.
 	replayable := isRetryableMethod(method)
 
+	// ETag / If-None-Match caching applies to GET requests when enabled and the
+	// caller did not explicitly supply an If-None-Match header.
+	useETagCache := c.etagCache != nil && strings.EqualFold(method, http.MethodGet)
+	if useETagCache {
+		for k := range headers {
+			if strings.EqualFold(k, "If-None-Match") {
+				useETagCache = false
+				break
+			}
+		}
+	}
+	var cachedEntry *etagCacheEntry
+	if useETagCache {
+		cachedEntry = c.etagCache.get(requestURL)
+	}
+
 	var lastErr error
 
 	// spent is the automatic wait already consumed by this call. maxWait is a
@@ -902,6 +1153,9 @@ func (c *Client) doRequestWithHeaders(ctx context.Context, method, endpoint stri
 		}
 
 		c.setHeaders(req)
+		if useETagCache && cachedEntry != nil {
+			req.Header.Set("If-None-Match", cachedEntry.etag)
+		}
 		for k, v := range headers {
 			req.Header.Set(k, v)
 		}
@@ -927,8 +1181,26 @@ func (c *Client) doRequestWithHeaders(ctx context.Context, method, endpoint stri
 			return nil, err
 		}
 
+		// 304 Not Modified: replay cached 200 OK payload with merged headers.
+		if resp.StatusCode == http.StatusNotModified && useETagCache && cachedEntry != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			c.etagCache.recordHit(requestURL)
+			replayed := replayCached304(resp, cachedEntry)
+			c.observeSuccessHeaders(replayed.Header)
+			return replayed, nil
+		}
+
 		// Success
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if useETagCache {
+				c.etagCache.recordMiss()
+				if err := c.etagCache.maybeStoreETag(requestURL, resp); err != nil {
+					_ = resp.Body.Close()
+					return nil, err
+				}
+			}
+			c.observeSuccessHeaders(resp.Header)
 			return resp, nil
 		}
 

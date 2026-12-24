@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Zero-dependency offline Ed25519 signature verification (`VerifyResponse`,
+  `SignatureVerifier`, `Client.VerifyResponse`) against
+  `/.well-known/jwks.json` using Go stdlib `crypto/ed25519`, `crypto/sha256`,
+  `crypto/subtle`, and `encoding/base64`, with a thread-safe 1h TTL JWKS cache
+  and automatic refresh on key rotation, plus online verification via
+  `Client.VerifyOnline` (`POST /v1/verify`) returning `*SignatureReceipt`.
+- Self-serve HTTP 402 recovery URLs (`CheckoutURL`, `CreditPackCheckoutURL`,
+  `UpgradeURL`, `PortalURL`, `RecoveryURL()`) parsed onto `*APIError` and
+  included in `Error() string`, plus proactive billing warning header support
+  (`X-OilPriceAPI-Billing-Status`, `X-OilPriceAPI-Billing-Action`) via
+  `WithOnBillingWarning` and `LastBillingWarning()`.
+- Batch prices (`GetBatchPrices` via `POST /v1/prices/batch`, up to 50 codes).
+- Thread-safe, bounded `ETag` / `If-None-Match` (`304 Not Modified`) caching
+  for GET requests, enabled by default and opt-outable via `WithETagCache(false)`
+  and configurable via `WithETagCacheMaxEntries`.
+- US retail diesel helpers (`GetDieselPrice`, `GetDieselPriceByState`,
+  `GetDieselStations`) and port-specific bunker fuel helpers (`GetBunkerPrices`,
+  `GetBunkerPortPrice`, `CompareBunkerPorts`).
+- Zero-dependency freight and maritime fuel surcharge calculator
+  (`CalculateFuelSurcharge` and `Client.CalculateFuelSurcharge`) returning
+  typed FSC percentage, per-mile rate, total surcharge, source timestamp, and
+  attached `*SignatureReceipt` / `VerifyURL` for invoice audits.
+
+### Fixed
+
+- Issue #51: `CreateSubscription` now sends the server-allowlisted
+  `X-OPA-Source: api` (`DefaultSubscriptionSource = "api"`) and carries Go SDK
+  attribution in `X-OPA-Tool: sdk-go` (`DefaultSubscriptionTool = "sdk-go"`) so
+  SDK-created watches retain attribution instead of having `X-OPA-Source: sdk-go`
+  discarded by the API.
+
 ## [1.8.0] - 2026-10-03
 
 ### Added
