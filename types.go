@@ -1338,6 +1338,9 @@ func WithNarrative(narrative bool) MarketBriefOption {
 // Subscription is a persistent agent "watch": a saved set of commodity codes
 // that emits events when configured conditions are met. It is returned by the
 // subscription CRUD endpoints.
+//
+// Source reflects the server's allowlisted values: "mcp", "api", or
+// "dashboard". SDK attribution is carried in ToolName (default "sdk-go").
 type Subscription struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name"`
@@ -1377,10 +1380,11 @@ type SubscriptionResponse struct {
 
 // SubscriptionInput contains the parameters for creating a subscription.
 //
-// Provide IntervalSeconds directly, or use WithInterval on the input via the
-// IntervalString helper to convert a friendly duration ("5m", "1h") to seconds.
-// Source and ToolName are sent as the X-OPA-Source / X-OPA-Tool attribution
-// headers (Source defaults to "sdk-go" when left blank).
+// Provide IntervalSeconds directly, or use ParseInterval to convert a friendly
+// duration ("5m", "1h") to seconds. Source and ToolName are sent as the
+// X-OPA-Source / X-OPA-Tool attribution headers (Source defaults to "api" and
+// ToolName defaults to "sdk-go" when left blank). The server allowlist for
+// Source is "mcp", "api", and "dashboard".
 type SubscriptionInput struct {
 	Name            string   `json:"name"`
 	Codes           []string `json:"codes"`

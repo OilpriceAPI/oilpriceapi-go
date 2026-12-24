@@ -208,14 +208,14 @@ func TestCreateSubscription(t *testing.T) {
 		wantStatusCode int
 	}{
 		{
-			name: "defaults source to sdk-go",
+			name: "defaults source to api and tool to sdk-go (#51)",
 			input: SubscriptionInput{
 				Name:            "Crude watch",
 				Codes:           []string{"BRENT_CRUDE_USD"},
 				IntervalSeconds: 300,
 			},
-			wantSource:     "sdk-go",
-			wantTool:       "",
+			wantSource:     "api",
+			wantTool:       "sdk-go",
 			wantStatusCode: http.StatusOK,
 		},
 		{

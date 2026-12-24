@@ -14,8 +14,16 @@ import (
 )
 
 // DefaultSubscriptionSource is the attribution source sent as the X-OPA-Source
-// header when a SubscriptionInput does not set one explicitly.
-const DefaultSubscriptionSource = "sdk-go"
+// header when a SubscriptionInput does not set one explicitly. The server
+// allowlist accepts "mcp", "api", and "dashboard" (other values are normalized
+// to "api"); Go SDK attribution is carried via DefaultSubscriptionTool in
+// X-OPA-Tool.
+const DefaultSubscriptionSource = "api"
+
+// DefaultSubscriptionTool is the tool identifier sent as the X-OPA-Tool header
+// when a SubscriptionInput does not set ToolName explicitly, preserving Go SDK
+// attribution alongside the allowlisted X-OPA-Source header.
+const DefaultSubscriptionTool = "sdk-go"
 
 // GetMarketBrief fetches a multi-commodity structured market summary for the
 // given commodity codes (#3245 Phase 1a).
@@ -100,8 +108,10 @@ func (c *Client) GetSubscriptions(ctx context.Context) (*SubscriptionsResponse, 
 //
 // The input's Source and ToolName are sent as the X-OPA-Source and X-OPA-Tool
 // attribution headers rather than in the JSON body; Source defaults to
-// DefaultSubscriptionSource ("sdk-go") when blank. Set IntervalSeconds directly,
-// or convert a friendly duration with ParseInterval ("5m", "1h").
+// DefaultSubscriptionSource ("api") and ToolName defaults to
+// DefaultSubscriptionTool ("sdk-go") when blank. The server allowlist for
+// Source is "mcp", "api", and "dashboard". Set IntervalSeconds directly, or
+// convert a friendly duration with ParseInterval ("5m", "1h").
 //
 // Example:
 //
@@ -122,9 +132,14 @@ func (c *Client) CreateSubscription(ctx context.Context, input SubscriptionInput
 		source = DefaultSubscriptionSource
 	}
 
-	headers := map[string]string{"X-OPA-Source": source}
-	if input.ToolName != "" {
-		headers["X-OPA-Tool"] = input.ToolName
+	toolName := input.ToolName
+	if toolName == "" {
+		toolName = DefaultSubscriptionTool
+	}
+
+	headers := map[string]string{
+		"X-OPA-Source": source,
+		"X-OPA-Tool":   toolName,
 	}
 
 	resp, err := c.doRequestWithHeaders(ctx, "POST", "/v1/subscriptions", bytes.NewReader(body), headers)

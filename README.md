@@ -131,23 +131,102 @@ dataset access and limits vary by plan, source, and account entitlement.
 client := oilpriceapi.NewClient(apiKey,
     oilpriceapi.WithTimeout(15*time.Second),
     oilpriceapi.WithRetries(2),
+    oilpriceapi.WithETagCache(true),             // enabled by default; pass false to opt out
+    oilpriceapi.WithETagCacheMaxEntries(512),    // bounded LRU cache for GET 304 replay
+    oilpriceapi.WithOnBillingWarning(func(w oilpriceapi.BillingWarning) {
+        log.Printf("billing status=%s action=%s", w.Status, w.ActionURL)
+    }),
 )
 ```
 
 `WithBaseURL` and `WithHTTPClient` are available for testing and custom network
 configuration. All client methods accept `context.Context`.
 
+## Batch Prices
+
+Fetch up to 50 commodity codes in a single `POST /v1/prices/batch` request:
+
+```go
+batch, err := client.GetBatchPrices(ctx, []string{
+    "BRENT_CRUDE_USD",
+    "WTI_USD",
+    "DIESEL_USD",
+})
+if err != nil {
+    log.Fatal(err)
+}
+for _, p := range batch.Data.Prices {
+    fmt.Printf("%s: %.2f %s/%s (updated %s)\n", p.Code, p.Price, p.Currency, p.Unit, p.UpdatedAt)
+}
+```
+
+## Offline Ed25519 Signature Verification
+
+Signed OilPriceAPI JSON responses carry `X-OilPriceAPI-*` Ed25519 attestation
+headers. Verify any captured response offline using only the Go standard library
+against `https://api.oilpriceapi.com/.well-known/jwks.json` (with 1-hour JWKS
+caching and automatic refresh on key rotation), or online via `POST /v1/verify`:
+
+```go
+// Offline verification (zero external dependencies)
+receipt, err := oilpriceapi.VerifyResponse(ctx, rawBody, resp.Header)
+if err != nil {
+    log.Fatalf("invalid receipt: %v", err)
+}
+fmt.Printf("verified=%v kid=%s sha256=%s verify_url=%s\n",
+    receipt.Valid, receipt.KeyID, receipt.ContentSHA256, receipt.VerifyURL)
+
+// Or verify online via POST /v1/verify (no API key required)
+onlineReceipt, err := client.VerifyOnline(ctx, oilpriceapi.VerifyRequest{
+    Body:      string(rawBody),
+    Timestamp: resp.Header.Get(oilpriceapi.HeaderSignatureTimestamp),
+    Signature: resp.Header.Get(oilpriceapi.HeaderSignature),
+})
+```
+
+## Fuel Surcharge Invoice Audits
+
+Compute freight or maritime fuel surcharges (FSC/BAF) with source timestamps
+and attached cryptographic receipts:
+
+```go
+calc, err := client.CalculateFuelSurcharge(ctx, oilpriceapi.FuelSurchargeInput{
+    Commodity:           "DIESEL_RETAIL_USD",
+    BasePrice:           1.25,
+    Increment:           0.05,
+    PercentPerIncrement: 1.0,
+    MPG:                 6.5,
+    LinehaulAmount:      2500.00,
+    VerifySignature:     true, // verifies Ed25519 headers offline via JWKS
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Printf("FSC=%.2f%% per_mile=$%.4f total=$%.2f as_of=%s verify=%s\n",
+    calc.SurchargePercent, calc.PerMileRate, calc.TotalSurcharge,
+    calc.SourceTimestamp, calc.VerifyURL)
+```
+
+For diesel and bunker fuel lookups directly, use `GetDieselPrice`,
+`GetDieselPriceByState`, `GetDieselStations`, `GetBunkerPrices`,
+`GetBunkerPortPrice`, and `CompareBunkerPorts`.
+
 ## Core Methods
 
 | Use case | SDK method |
 | --- | --- |
 | Latest price | `GetLatestPrices` |
+| Batch prices (up to 50 codes) | `GetBatchPrices` |
 | Historical prices | `GetHistoricalPrices` |
 | Commodity catalog | `GetCommodities` |
 | Futures and curves | `GetFuturesLatest`, `GetFuturesCurve` |
 | Forecasts | `GetForecasts` |
 | Storage and rig counts | `GetStorage`, `GetRigCounts` |
-| Marine fuels and drilling | `GetMarineFuels`, `GetDrillingSummary` |
+| Diesel retail & stations | `GetDieselPrice`, `GetDieselPriceByState`, `GetDieselStations` |
+| Bunker & marine fuels | `GetBunkerPrices`, `GetBunkerPortPrice`, `CompareBunkerPorts`, `GetMarineFuels` |
+| Fuel surcharge invoice audits | `CalculateFuelSurcharge`, `client.CalculateFuelSurcharge` |
+| Ed25519 receipt verification | `VerifyResponse`, `SignatureVerifier`, `client.VerifyResponse`, `client.VerifyOnline` |
+| Drilling intelligence | `GetDrillingSummary` |
 | Well production | `client.WellProduction()` |
 | Alerts | `GetAlerts`, `CreateAlert`, `UpdateAlert`, `DeleteAlert` |
 | Webhooks | `ListWebhooks`, `CreateWebhook`, `UpdateWebhook`, `DeleteWebhook` |
@@ -242,7 +321,7 @@ if err == nil && response.FrontMonth != nil {
 `WithContract` accepts the API slug or a supported short code such as `BZ` or
 `CL`. The SDK keeps unknown slugs forward-compatible.
 
-## Typed Errors
+## Typed Errors & Self-Serve 402 Recovery
 
 ```go
 response, err := client.GetLatestPrices(ctx,
@@ -258,16 +337,23 @@ if err != nil {
         log.Print("replace OILPRICEAPI_KEY with an active key")
     case errors.As(err, &rateErr):
         log.Printf("retry after %d seconds", rateErr.RetryAfter)
-    case errors.As(err, &apiErr) && (apiErr.StatusCode == 402 || apiErr.StatusCode == 403):
+    case errors.As(err, &apiErr) && apiErr.IsPaymentRequired():
+        log.Printf("payment required: checkout=%s credit_pack=%s upgrade=%s portal=%s",
+            apiErr.CheckoutURL, apiErr.CreditPackCheckoutURL, apiErr.UpgradeURL, apiErr.PortalURL)
+    case errors.As(err, &apiErr) && apiErr.StatusCode == 403:
         log.Print("review dataset access at https://www.oilpriceapi.com/pricing")
     default:
         log.Printf("request failed: %v", err)
     }
 }
+
+if warning := client.LastBillingWarning(); warning != nil {
+    log.Printf("proactive billing warning: status=%s portal=%s", warning.Status, warning.ActionURL)
+}
 ```
 
-The SDK also exposes `NotFoundError`, `ServerError`, and
-`StreamRejectedError`.
+The SDK also exposes `NotFoundError`, `ServerError`, `SignatureVerificationError`,
+and `StreamRejectedError`.
 
 ## Raw Escape Hatch
 
