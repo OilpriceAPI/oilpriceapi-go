@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- UK NBP gas (`nbp-gas`, pence per therm) and Irish SEM baseload power
+  (`irish-power`, EUR per MWh) daily settlements: `GetSettlementCurve` returns
+  the curve for one trading date and `GetSettlementHistory` returns one month,
+  quarter, year or NBP season. NBP quarters, seasons and years are averages
+  derived from the monthly contracts. Irish power is thinly traded, so a
+  settlement may be an exchange estimate. `GetFuturesLatest` and
+  `GetFuturesCurve` refuse these two families because their response has no
+  last price.
+
 ## [1.9.0] - 2026-12-24
 
 ### Added

@@ -44,6 +44,9 @@ var futuresContractSlugs = map[string]string{
 	"JKM": "lng-jkm",
 	"EUA": "eu-carbon",
 	"UKA": "uk-carbon",
+	// Served by GetSettlementCurve and GetSettlementHistory.
+	"NBP":  "nbp-gas",
+	"ISEM": "irish-power",
 }
 
 // futuresSlug resolves a user-supplied contract value to the API path slug.
@@ -602,7 +605,11 @@ func (c *Client) GetFuturesLatest(ctx context.Context, opts ...FuturesOption) (*
 		opt(options)
 	}
 
-	endpoint := "/v1/futures/" + futuresSlug(options.Contract)
+	slug := futuresSlug(options.Contract)
+	if err := rejectSettlementCurve(slug); err != nil {
+		return nil, err
+	}
+	endpoint := "/v1/futures/" + slug
 
 	resp, err := c.doRequest(ctx, "GET", endpoint, nil)
 	if err != nil {
@@ -637,7 +644,11 @@ func (c *Client) GetFuturesCurve(ctx context.Context, opts ...FuturesOption) (*F
 		opt(options)
 	}
 
-	endpoint := "/v1/futures/" + futuresSlug(options.Contract) + "/curve"
+	slug := futuresSlug(options.Contract)
+	if err := rejectSettlementCurve(slug); err != nil {
+		return nil, err
+	}
+	endpoint := "/v1/futures/" + slug + "/curve"
 
 	resp, err := c.doRequest(ctx, "GET", endpoint, nil)
 	if err != nil {
