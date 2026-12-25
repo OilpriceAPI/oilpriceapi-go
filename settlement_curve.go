@@ -31,8 +31,8 @@ type SettlementContract struct {
 // SettlementCurve is the response from /v1/futures/nbp-gas and
 // /v1/futures/irish-power: every contract settled on one trading date.
 type SettlementCurve struct {
-	Name     string `json:"name"`
-	Exchange string `json:"exchange"`
+	Name   string `json:"name"`
+	Source string `json:"source"`
 	// Currency is "GBp" (pence sterling, not pounds) for NBP and "EUR" for
 	// Irish power.
 	Currency string `json:"currency"`
@@ -54,7 +54,7 @@ type DailySettlement struct {
 // SettlementHistory is one contract by trading date, oldest first.
 type SettlementHistory struct {
 	Name        string            `json:"name"`
-	Exchange    string            `json:"exchange"`
+	Source      string            `json:"source"`
 	Currency    string            `json:"currency"`
 	Unit        string            `json:"unit"`
 	Note        string            `json:"note,omitempty"`

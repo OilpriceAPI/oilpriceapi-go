@@ -26,7 +26,7 @@ func settlementServer(t *testing.T, body string) (*Client, *[]*url.URL) {
 }
 
 func TestGetSettlementCurve(t *testing.T) {
-	const body = `{"name":"UK NBP Natural Gas Futures","exchange":"ICE Futures Europe","currency":"GBp",
+	const body = `{"name":"UK NBP Natural Gas Futures","source":"market_reporting","currency":"GBp",
 		"unit":"pence per therm","trade_date":"2026-12-23","stale":false,"contracts":[
 		{"contract":"2027-Q1","period":"quarter","delivery_start":"2027-01-01","delivery_end":"2027-03-31",
 		"settlement":161.73,"derived":true}]}`
