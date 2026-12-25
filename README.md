@@ -220,6 +220,7 @@ For diesel and bunker fuel lookups directly, use `GetDieselPrice`,
 | Historical prices | `GetHistoricalPrices` |
 | Commodity catalog | `GetCommodities` |
 | Futures and curves | `GetFuturesLatest`, `GetFuturesCurve` |
+| UK NBP gas and Irish power settlements | `GetSettlementCurve`, `GetSettlementHistory` |
 | Forecasts | `GetForecasts` |
 | Storage and rig counts | `GetStorage`, `GetRigCounts` |
 | Diesel retail & stations | `GetDieselPrice`, `GetDieselPriceByState`, `GetDieselStations` |
@@ -320,6 +321,19 @@ if err == nil && response.FrontMonth != nil {
 
 `WithContract` accepts the API slug or a supported short code such as `BZ` or
 `CL`. The SDK keeps unknown slugs forward-compatible.
+
+UK NBP gas and Irish power are daily settlement curves with their own methods:
+
+```go
+curve, err := client.GetSettlementCurve(ctx, "nbp-gas", "2026-12-23")
+history, err := client.GetSettlementHistory(ctx, "irish-power", "2027-Q1", "2026-12-01", "")
+```
+
+NBP is quoted in pence per therm (`Currency` is `GBp`, not pounds); its
+quarters, seasons and years are averages derived from the monthly contracts and
+are marked `Derived`. Irish power is quoted in EUR per MWh and is thinly traded,
+so a settlement may be an exchange estimate. The UK day-ahead price is the
+ordinary code `NATURAL_GAS_NBP_DAY_AHEAD_GBP`, also in pence per therm.
 
 ## Typed Errors & Self-Serve 402 Recovery
 
